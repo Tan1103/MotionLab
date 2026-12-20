@@ -1,0 +1,394 @@
+<template>
+  <div class="page">
+    <div class="head">
+      <text class="mode">线性加速度</text>
+      <div class="status">
+        <div class="dot"></div>
+        <text class="state">{{status}}</text>
+      </div>
+    </div>
+    <div class="readout">
+      <text class="number" style="font-size:{{size}}px;">{{value}}</text>
+      <text class="unit" onclick="showReference">m/s²</text>
+    </div>
+    <stack class="ruler">
+      <image class="ruler" src="/common/ticks.png"></image>
+      <image if="{{hasData}}" class="needle" style="margin-left:{{needle}}px;" src="/common/needle.png"></image>
+    </stack>
+    <stack class="plot">
+      <image class="grid" src="/common/grid.png"></image>
+      <image for="{{slots}}" src="{{$item.src}}" style="width:{{$item.w}}px;height:{{$item.h}}px;margin-left:{{(($idx+shift)%60)*5+4-$item.w}}px;margin-top:{{$item.y}}px;opacity:{{$item.on}};"></image>
+      <image if="{{hasData}}" class="tip" style="margin-top:{{tip}}px;" src="/common/tip.png"></image>
+      <text class="hint" if="{{!hasData}}">{{failed ? '暂无数据 · 请重试' : paused ? '已暂停' : calibrated ? '等待采样' : '请保持静止约 1 秒'}}</text>
+    </stack>
+    <div class="caption">
+      <text class="meta">{{inspect ? '静置原值' : '12 秒'}}</text>
+      <text class="scale">{{inspect ? reference : low + ' – ' + high}}</text>
+    </div>
+    <div class="axes">
+      <text for="{{names}}" class="axis" style="background-color:{{$idx === axis ? '#ffffff' : '#e7e4da'}};color:{{$idx === axis ? '#b73a0a' : '#242826'}};" onclick="select($idx)">{{$item}}</text>
+    </div>
+    <div class="controls">
+      <div class="primary" onclick="toggle">
+        <image class="play" if="{{!failed}}" src="{{paused ? '/common/play.png' : '/common/pause.png'}}"></image>
+        <text class="label">{{failed ? '重试' : paused ? '继续' : '暂停'}}</text>
+      </div>
+      <div class="clear" onclick="reset">
+        <image class="clearIcon" src="/common/clear.png"></image>
+      </div>
+    </div>
+  </div>
+</template>
+<script>
+import sensor from '@system.sensor'
+// Keep sensor data out of Vela's reactive state. Reuse each of the 60 rows.
+const STANDARD_G = 9.80665
+let scale = 0
+const GAP_MS = 1500
+const FRAME_MS = 100
+const BUCKET_MS = 200
+const samples = [], paths = []
+for (let i=0;i<60;i++) samples.push({t:0,row:[0,0,0,0]})
+// At width 9, cover crops a taller sprite around its centre, without scaling.
+const slopes = [0,1,2,3,4,5,7,10,14,20,28,40,56,76]
+for (let i=0, k=0;i<=76;i++) {
+  if (i>slopes[k]) k++
+  paths[76+i] = '/common/s'+slopes[k]+'.png'
+  paths[76-i] = '/common/s'+(-slopes[k])+'.png'
+}
+// Keep each image bound to its time bucket. Scrolling changes one offset,
+// without reloading every sprite or replacing the list at wrap-around.
+function createSlots() {
+  const slots = []
+  for (let i=0;i<60;i++) slots.push({src:'/common/point.png',w:4,h:4,y:48,on:0})
+  return slots
+}
+// One off-screen anchor clips short interpolated spans at the left edge.
+// It never contributes to the visible extrema.
+let anchor = {t:-1,row:[0,0,0,0]}
+let exactAxis = -1, exactValue = 0
+let shownAxis = -1, shownValue = 0
+const geometry = []
+let head = 0, count = 0, flat = false
+let timer = null, generation = 0, visible = false
+function clearSamples() {
+  head = count = 0
+  shownAxis = -1
+  anchor.t = -1
+  exactAxis = -1
+  flat = false
+}
+function readout(page,v) {
+  if (shownAxis===page.axis && shownValue===v) return
+  shownAxis = page.axis
+  shownValue = v
+  const value = fmt(v)
+  if (page.value!==value) {
+    page.value = value
+    const size = value.length<=5 ? 72 : value.length<=7 ? 54 : 42
+    if (page.size!==size) page.size = size
+  }
+  const signed = page.axis!==0
+  const x = (signed ? 144 : 0) + (Math.abs(v)<0.005 ? 0 : v*(signed ? 14.4 : 28.8))
+  const needle = Math.round(Math.max(0,Math.min(288,x)))
+  if (page.needle!==needle) page.needle = needle
+}
+function valid(v) { return typeof v === 'number' && isFinite(v) }
+function fmt(n) {
+  if (Math.abs(n)<0.005) return '0.00'
+  return n.toFixed(Math.abs(n) >= 10000 ? 0 : 2)
+}
+export default {
+  private: {
+    calibrated:false, inspect:false, reference:'--', paused:false, failed:false, status:'连接中',
+    names:['合成','X','Y','Z'], axis:0, size:72, needle:0, tip:44,
+    slots:createSlots(), shift:0, hasData:false, low:'--', high:'--', value:'--'
+  },
+  onShow() {
+    visible = true
+    this.start()
+  },
+  onHide() {
+    visible = false
+    this.stop()
+  },
+  onDestroy() {
+    visible = false
+    this.stop()
+    clearSamples()
+    geometry.length = 0
+    scale = 0
+    this.calibrated = this.inspect = false
+  },
+  showReference() {
+    if (this.calibrated) this.inspect = !this.inspect
+  },
+  stop() {
+    generation++
+    if (timer !== null) {
+      clearInterval(timer)
+      timer = null
+      try { sensor.unsubscribeAccelerometer() }
+      catch (e) { console.log('Motion Lab: unsubscribe failed') }
+    }
+  },
+  start() {
+    this.stop()
+    if (!visible || this.paused) return
+    this.failed = false
+    this.status = scale ? '连接中' : '校准中'
+    const id = generation
+    let last = Date.now(), lastRead = -Infinity, received = false, dirty = false
+    const fail = () => {
+      if (id !== generation) return
+      this.stop()
+      this.failed = true
+      this.status = '无信号'
+      this.render()
+    }
+    // One gravity estimate per subscription. Filter before downsampling.
+    let gx = 0, gy = 0, gz = 0
+    let since = 0, n = 0, sx = 0, sy = 0, sz = 0
+    const callback = data => {
+      if (id !== generation || !data) return
+      let {x,y,z} = data
+      if (!valid(x)||!valid(y)||!valid(z)||!valid(x*x+y*y+z*z)) return
+      const at = Date.now(), dt = at-last
+      // Fit one common scale from the stable three-axis gravity vector.
+      // Discard moving windows without publishing uncalibrated samples.
+      if (!scale) {
+        last = at
+        if (dt<0 || dt>=GAP_MS) n = 0
+        if (n) {
+          const dx=x-sx/n, dy=y-sy/n, dz=z-sz/n
+          if ((dx*dx+dy*dy+dz*dz)*n*n > 0.0025*(sx*sx+sy*sy+sz*sz)) n=0
+        }
+        if (!n) {
+          since = at
+          sx = sy = sz = 0
+        }
+        sx+=x
+        sy+=y
+        sz+=z
+        n++
+        if (n<5 || at-since<600) return
+        const rawG = Math.sqrt(sx*sx+sy*sy+sz*sz)/n
+        if (!valid(rawG) || rawG<0.000001) {
+          n=0
+          return
+        }
+        scale = STANDARD_G/rawG
+        this.reference = rawG.toFixed(4)
+        this.calibrated = true
+      }
+      x*=scale
+      y*=scale
+      z*=scale
+      if (!received || dt<0 || dt>=GAP_MS) {
+        gx = x
+        gy = y
+        gz = z
+      } else {
+        const weight = 1-Math.exp(-dt/800)
+        gx += weight*(x-gx)
+        gy += weight*(y-gy)
+        gz += weight*(z-gz)
+      }
+      x -= gx
+      y -= gy
+      z -= gz
+      const magnitude = Math.sqrt(x*x+y*y+z*z)
+      if (!valid(magnitude)) return
+      last = at
+      const restarting = !received
+      if (!received) this.status = '实时'
+      received = true
+      // Reserve a full window before time zero for relative test clocks.
+      const t = Math.floor(at/BUCKET_MS)+60
+      const prev = count ? samples[(head+count-1)%60] : null
+      if (prev && (dt<0 || t<prev.t)) clearSamples()
+      const replace = count && prev.t===t
+      if (replace) count--
+      while (count && samples[head].t<=t-60) {
+        const expired = samples[head]
+        samples[head] = anchor
+        anchor = expired
+        head = (head+1)%60
+        count--
+      }
+      const sample = samples[(head+count)%60]
+      sample.breakBefore = restarting || dt>=GAP_MS || (replace && prev.breakBefore)
+      sample.t = t
+      const row = sample.row
+      row[0] = magnitude
+      row[1] = x
+      row[2] = y
+      row[3] = z
+      count++
+      if (exactAxis>=0 && count===60 && !sample.breakBefore && row[exactAxis]===exactValue) return
+      exactAxis = -1
+      // Publish the latest reading directly. Never enqueue a redraw per sample.
+      if (at-lastRead>=50 || at<lastRead) {
+        lastRead = at
+        readout(this,row[this.axis])
+      }
+      dirty = true
+      if (!this.hasData) {
+        this.render()
+        dirty = false
+      }
+    }
+    timer = setInterval(() => {
+      if (id !== generation) return
+      if (Date.now()-last > 5000) return fail()
+      if (dirty && count) {
+        dirty = false
+        this.render()
+      }
+    },FRAME_MS)
+    try {
+      sensor.subscribeAccelerometer({interval:'ui',callback,fail})
+    } catch(e) { fail() }
+  },
+  render() {
+    exactAxis = -1
+    if (!count) {
+      for (let i=0;i<60;i++) {
+        if (geometry[i]) this.slots[i].on = 0
+        geometry[i] = 0
+      }
+      this.hasData = false
+      this.value = this.low = this.high = '--'
+      this.size = 72
+      this.needle = this.axis===0 ? 0 : 144
+      return
+    }
+    const a = this.axis, latest = samples[(head+count-1)%60]
+    const v = latest.row[a]
+    readout(this,v)
+    let lo = v, hi = v, continuous = count===60
+    for (let i=0;i<count;i++) {
+      const sample = samples[(head+i)%60]
+      if (i && sample.breakBefore) continuous = false
+      const reading = sample.row[a]
+      if (reading<lo) lo = reading
+      if (reading>hi) hi = reading
+    }
+    if (continuous && hi===lo) {
+      exactAxis = a
+      exactValue = v
+    }
+    const low = fmt(lo), high = hi===lo ? low : fmt(hi)
+    if (this.low!==low) this.low = low
+    if (this.high!==high) this.high = high
+    const horizontal = continuous && hi-lo<0.1/76
+    if (horizontal && flat) return
+    flat = horizontal
+    const mid = (lo+hi)/2, span = Math.max(0.1,hi-lo)
+    const page = this
+    const first = latest.t-59
+    let next = first, prevY, prev
+    function hideUntil(t) {
+      while (next<t) {
+        const index = next++%60
+        if (geometry[index]) {
+          page.slots[index].on = 0
+          geometry[index] = 0
+        }
+      }
+    }
+    function segment(y,from) {
+      const index = next++%60
+      const join = from!==undefined, d = join ? y-from : 0
+      const key = y*160+(join ? d+76 : 153)
+      if (geometry[index]===key) return
+      const item = page.slots[index]
+      const src = join ? paths[d+76] : '/common/point.png'
+      const w = join ? 9 : 4, h = 4+Math.abs(d), top = y-Math.max(0,d)-2
+      if (item.src!==src) item.src = src
+      if (item.w!==w) item.w = w
+      if (item.h!==h) item.h = h
+      if (item.y!==top) item.y = top
+      if (!geometry[index]) item.on = 1
+      geometry[index] = key
+    }
+    for (let i=0;i<count;i++) {
+      const s = samples[(head+i)%60]
+      const y = Math.round(50-76*((s.row[a]-mid)/span))
+      if (!prev && anchor.t>=0 && s.t>first && !s.breakBefore) {
+        const start = anchor.row[a]+(s.row[a]-anchor.row[a])*(first-anchor.t)/(s.t-anchor.t)
+        prevY = Math.max(12,Math.min(88,Math.round(50-76*((start-mid)/span))))
+        segment(prevY)
+      }
+      if (prevY!==undefined && !s.breakBefore) {
+        const steps = s.t-(prev ? prev.t : first)
+        let from = prevY
+        for (let j=1;j<steps;j++) {
+          const to = Math.round(prevY+(y-prevY)*j/steps)
+          segment(to,from)
+          from = to
+        }
+        segment(y,from)
+      } else {
+        hideUntil(s.t)
+        segment(y)
+      }
+      prevY = y
+      prev = s
+    }
+    const shift = (60-first%60)%60
+    if (shift!==this.shift) this.shift = shift
+    if (this.tip!==prevY-6) this.tip = prevY-6
+    if (!this.hasData) this.hasData = true
+  },
+  select(i) {
+    this.axis = Number(i)
+    this.render()
+  },
+  toggle() {
+    if (this.failed || this.paused) {
+      this.paused = false
+      this.start()
+    } else {
+      this.paused = true
+      this.stop()
+      this.status = '已暂停'
+      this.render()
+    }
+  },
+  reset() {
+    clearSamples()
+    this.render()
+  }
+}
+</script>
+<style>
+.page {width:336px;height:480px;background-color:#f7f4eb;flex-direction:column;align-items:center;}
+.head,.readout,.axes,.caption,.controls {width:288px;align-items:center;justify-content:space-between;}
+.head {height:52px;margin-top:11px;width:276px;}
+.mode {font-size:23px;font-weight:bold;color:#242826;width:165px;height:52px;}
+.status {height:52px;width:108px;align-items:center;justify-content:flex-end;}
+.dot {width:8px;height:8px;border-radius:4px;background-color:#b13e12;margin-right:7px;}
+.state {font-size:17px;color:#a83d13;font-weight:bold;}
+.readout {height:92px;}
+.number {color:#242826;font-weight:bold;}
+.unit {font-size:24px;color:#34362f;font-weight:bold;margin-top:22px;width:76px;height:52px;text-align:right;}
+.ruler {width:300px;height:36px;}
+.needle {width:12px;height:36px;}
+.plot {width:304px;height:100px;margin-top:8px;}
+.grid {width:300px;height:100px;}
+.tip {width:12px;height:12px;margin-left:291px;}
+.hint {width:300px;height:100px;text-align:center;color:#45453d;font-size:20px;}
+.caption {height:41px;}
+.meta,.scale {font-size:17px;color:#353831;}
+.axes {height:48px;border-radius:14px;background-color:#e7e4da;}
+.axes {justify-content:center;}
+.axis {width:70px;height:42px;font-size:20px;text-align:center;border-radius:11px;font-weight:bold;}
+.controls {margin-top:15px;height:57px;}
+.primary,.clear {height:57px;border-radius:29px;align-items:center;justify-content:center;}
+.primary {width:200px;background-color:#252826;}
+.label {color:#ffffff;font-size:22px;font-weight:bold;}
+.play {width:22px;height:22px;margin-right:9px;}
+.clear {width:76px;background-color:#ff6026;}
+.clearIcon {width:30px;height:30px;}
+</style>

@@ -1,0 +1,309 @@
+<template>
+  <div class="page">
+    <div class="head">
+      <text class="mode">线性加速度</text>
+      <div class="status">
+        <div class="dot"></div>
+        <text class="state">{{status}}</text>
+      </div>
+    </div>
+    <div class="readout">
+      <text class="number" style="font-size:{{size}}px;">{{value}}</text>
+      <text class="unit">估算值</text>
+    </div>
+    <stack class="ruler">
+      <image class="ruler" src="/common/ticks.png"></image>
+      <image if="{{trace.length}}" class="needle" style="margin-left:{{needle}}px;" src="/common/needle.png"></image>
+    </stack>
+    <stack class="plot">
+      <image class="grid" src="/common/grid.png"></image>
+      <image for="{{slots}}" src="{{trace[$item]}}" style="width:{{trace[$item+1]}}px;height:{{trace[$item+2]}}px;margin-left:{{trace[$item+3]}}px;margin-top:{{trace[$item+4]}}px;"></image>
+      <image if="{{trace.length}}" class="tip" style="margin-top:{{tip}}px;" src="/common/tip.png"></image>
+      <text class="hint" if="{{!trace.length}}">{{failed ? '暂无数据 · 请重试' : paused ? '已暂停' : '等待采样'}}</text>
+    </stack>
+    <div class="caption">
+      <text class="meta">12 秒</text>
+      <text class="scale">{{low}} – {{high}}</text>
+    </div>
+    <div class="axes">
+      <text for="{{names}}" class="axis" style="background-color:{{$idx === axis ? '#ffffff' : '#e7e4da'}};color:{{$idx === axis ? '#b73a0a' : '#242826'}};" onclick="select($idx)">{{$item}}</text>
+    </div>
+    <div class="controls">
+      <div class="primary" onclick="toggle">
+        <image class="play" if="{{!failed}}" src="{{paused ? '/common/play.png' : '/common/pause.png'}}"></image>
+        <text class="label">{{failed ? '重试' : paused ? '继续' : '暂停'}}</text>
+      </div>
+      <div class="clear" onclick="reset">
+        <image class="clearIcon" src="/common/clear.png"></image>
+      </div>
+    </div>
+  </div>
+</template>
+<script>
+import sensor from '@system.sensor'
+// Keep sensor data out of Vela's reactive state. Reuse each of the 60 rows.
+const samples = [], paths = []
+for (let i=0;i<60;i++) samples.push({t:0,at:0,row:[0,0,0,0]})
+// At width 9, cover crops a taller sprite around its centre, without scaling.
+const slopes = [0,1,2,3,4,5,7,10,14,20,28,40,56,76]
+for (let i=0, k=0;i<=76;i++) {
+  if (i>slopes[k]) k++
+  paths[76+i] = '/common/s'+slopes[k]+'.png'
+  paths[76-i] = '/common/s'+(-slopes[k])+'.png'
+}
+const normalWeight = 1-Math.exp(-0.25)
+// Compare the rasterized coordinates outside Vela's reactive view model.
+const pixels = []
+let pixelCount = 0, fullLine = false
+
+let head = 0, count = 0, flatAxis = -1, flatValue = 0
+let timer = null, generation = 0, visible = false
+function clearSamples() {
+  head = count = 0
+  flatAxis = -1
+}
+function valid(v) { return typeof v === 'number' && isFinite(v) }
+function fmt(n) {
+  if (Math.abs(n)<0.005) return '0.00'
+  return n.toFixed(Math.abs(n) >= 10000 ? 0 : 2)
+}
+export default {
+  private: {
+    paused:false, failed:false, status:'连接中',
+    names:['合成','X','Y','Z'], axis:0, size:72, needle:144, tip:44,
+    slots:[], trace:[], low:'--', high:'--', value:'--'
+  },
+  onShow() {
+    visible = true
+    this.start()
+  },
+  onHide() {
+    visible = false
+    this.stop()
+  },
+  onDestroy() { visible = false; this.stop() },
+  stop() {
+    generation++
+    if (timer !== null) {
+      clearInterval(timer)
+      timer = null
+      try { sensor.unsubscribeAccelerometer() }
+      catch (e) { console.log('Motion Lab: unsubscribe failed') }
+    }
+  },
+  start() {
+    this.stop()
+    if (!visible || this.paused) return
+    this.failed = false
+    this.status = '连接中'
+    const id = generation
+    let last = Date.now(), dirty = false, received = false
+    const fail = () => {
+      if (id !== generation) return
+      this.stop()
+      this.failed = true
+      this.status = '无信号'
+      this.render()
+    }
+    // One gravity estimate per subscription. Filter before downsampling.
+    let gx = 0, gy = 0, gz = 0
+    const callback = data => {
+      if (id !== generation || !data) return
+      let {x,y,z} = data
+      if (!valid(x)||!valid(y)||!valid(z)||!valid(x*x+y*y+z*z)) return
+      const at = Date.now(), dt = at-last
+      if (!received || dt<0 || dt>=550) {
+        gx = x
+        gy = y
+        gz = z
+      } else {
+        const weight = dt===200 ? normalWeight : 1-Math.exp(-dt/800)
+        gx += weight*(x-gx)
+        gy += weight*(y-gy)
+        gz += weight*(z-gz)
+      }
+      x -= gx
+      y -= gy
+      z -= gz
+      const magnitude = Math.sqrt(x*x+y*y+z*z)
+      if (!valid(magnitude)) return
+      last = at
+      if (!received) this.status = '实时'
+      received = true
+      const t = Math.floor(at/200)
+      const prev = count ? samples[(head+count-1)%60] : null
+      if (prev && t<prev.t) clearSamples()
+      if (count && prev.t===t) count--
+      while (count && samples[head].t<=t-60) {
+        head = (head+1)%60
+        count--
+      }
+      const sample = samples[(head+count)%60]
+      sample.t = t
+      sample.at = at
+      const row = sample.row
+      row[0] = magnitude
+      row[1] = x
+      row[2] = y
+      row[3] = z
+      count++
+      // Even when the selected channel is flat, keep every other axis current.
+      if (flatAxis>=0 && count===60 && row[flatAxis]===flatValue) return
+      flatAxis = -1
+      dirty = true
+    }
+    timer = setInterval(() => {
+      if (id !== generation) return
+      if (Date.now()-last > 5000) return fail()
+      if (dirty) {
+        dirty = false
+        this.render()
+      }
+    },200)
+    try {
+      sensor.subscribeAccelerometer({interval:'normal',callback,fail})
+    } catch(e) { fail() }
+  },
+  render() {
+    flatAxis = -1
+    if (!count) {
+      fullLine = false
+      pixelCount = 0
+      this.slots = []
+      this.trace = []
+      this.value = this.low = this.high = '--'
+      this.size = 72
+      this.tip = 44
+      this.needle = 144
+      return
+    }
+    const a = this.axis, latest = samples[(head+count-1)%60]
+    const v = latest.row[a]
+    const value = fmt(v)
+    if (value !== this.value) this.value = value
+    const size = value.length <= 5 ? 72 : value.length <= 7 ? 54 : 42
+    if (size !== this.size) this.size = size
+    let lo = v, hi = v
+    for (let i=0;i<count;i++) {
+      const reading = samples[(head+i)%60].row[a]
+      if (reading<lo) lo = reading
+      if (reading>hi) hi = reading
+    }
+    if (count===60 && hi===lo) {
+      flatAxis = a
+      flatValue = v
+    }
+    const low = lo===v ? value : fmt(lo), high = hi===v ? value : fmt(hi)
+    if (this.low!==low) this.low = low
+    if (this.high!==high) this.high = high
+    const mid = (lo+hi)/2, span = Math.max(0.1,hi-lo)
+    const needle = Math.round(144+288*((v-mid)/span))
+    if (needle!==this.needle) this.needle = needle
+    // Full, gap-free subpixel motion still updates numeric values and pointer.
+    const horizontal = count===60 && hi-lo<0.1/76
+    if (horizontal && fullLine) return
+    fullLine = horizontal
+    let prevY, prev
+    let length = 0, changed = false
+    function segment(x,y,from) {
+      // A path can represent several rises, so also compare the true height.
+      const join = from !== undefined
+      const d = join ? y-from : 0
+      const src = join ? paths[d+76] : '/common/point.png'
+      const top = y-Math.max(0,d)-2, left = x-(join?7:2), h = 4+Math.abs(d)
+      if (changed || pixels[length]!==src || pixels[length+2]!==h ||
+          pixels[length+3]!==left || pixels[length+4]!==top) {
+        changed = true
+        pixels[length] = src
+        pixels[length+1] = join ? 9 : 4
+        pixels[length+2] = h
+        pixels[length+3] = left
+        pixels[length+4] = top
+      }
+      length += 5
+    }
+    for (let index=0;index<count;index++) {
+      const s = samples[(head+index)%60]
+      const y = Math.round(50-76*((s.row[a]-mid)/span))
+      const x = 297-5*(latest.t-s.t)
+      // Interpolate only the displayed line across brief scheduling delays.
+      // Statistics and the pointer always use measured values.
+      if (prev && s.t===prev.t+1) {
+        segment(x,y,prevY)
+      } else if (prev && s.at-prev.at < 550) {
+        const steps = s.t-prev.t
+        let from = prevY
+        for (let i=1;i<=steps;i++) {
+          const to = Math.round(prevY+(y-prevY)*i/steps)
+          segment(x-5*(steps-i),to,from)
+          from = to
+        }
+      } else {
+        segment(x,y,undefined)
+      }
+      prevY = y
+      prev = s
+    }
+    if (!changed && length===pixelCount) return
+    pixelCount = length
+    // Flat bindings avoid 60 reactive objects per frame. Slot indices are
+    // offsets into [source, width, height, left, top] tuples.
+    const n = length/5
+    const old = this.slots.length
+    if (old>n) this.slots = this.slots.slice(0,n)
+    this.trace = pixels.slice(0,length)
+    if (old<n) {
+      const slots = []
+      for (let i=0;i<n;i++) slots.push(i*5)
+      this.slots = slots
+    }
+    if (this.tip!==prevY-6) this.tip = prevY-6
+  },
+  select(i) { this.axis = Number(i); this.render() },
+  toggle() {
+    if (this.failed || this.paused) {
+      this.paused = false
+      this.start()
+    } else {
+      this.paused = true
+      this.stop()
+      this.status = '已暂停'
+      this.render()
+    }
+  },
+  reset() {
+    clearSamples()
+    this.render()
+  }
+}
+</script>
+<style>
+.page {width:336px;height:480px;background-color:#f7f4eb;flex-direction:column;align-items:center;}
+.head,.readout,.axes,.caption,.controls {width:288px;align-items:center;justify-content:space-between;}
+.head {height:52px;margin-top:11px;width:276px;}
+.mode {font-size:23px;font-weight:bold;color:#242826;width:165px;height:52px;}
+.status {height:52px;width:108px;align-items:center;justify-content:flex-end;}
+.dot {width:8px;height:8px;border-radius:4px;background-color:#b13e12;margin-right:7px;}
+.state {font-size:17px;color:#a83d13;font-weight:bold;}
+.readout {height:92px;}
+.number {color:#242826;font-weight:bold;}
+.unit {font-size:18px;color:#34362f;margin-top:32px;font-weight:bold;}
+.ruler {width:300px;height:36px;}
+.needle {width:12px;height:36px;}
+.plot {width:304px;height:100px;margin-top:8px;}
+.grid {width:300px;height:100px;}
+.tip {width:12px;height:12px;margin-left:291px;}
+.hint {width:300px;height:100px;text-align:center;color:#45453d;font-size:20px;}
+.caption {height:41px;}
+.meta,.scale {font-size:17px;color:#353831;}
+.axes {height:48px;border-radius:14px;background-color:#e7e4da;}
+.axes {justify-content:center;}
+.axis {width:70px;height:42px;font-size:20px;text-align:center;border-radius:11px;font-weight:bold;}
+.controls {margin-top:15px;height:57px;}
+.primary,.clear {height:57px;border-radius:29px;align-items:center;justify-content:center;}
+.primary {width:200px;background-color:#252826;}
+.label {color:#ffffff;font-size:22px;font-weight:bold;}
+.play {width:22px;height:22px;margin-right:9px;}
+.clear {width:76px;background-color:#ff6026;}
+.clearIcon {width:30px;height:30px;}
+</style>

@@ -1,0 +1,17 @@
+{
+  "name": "motion-lab",
+  "private": true,
+  "version": "0.5.2",
+  "scripts": {
+    "start": "node scripts/start.cjs",
+    "build": "aiot build",
+    "test": "node test.cjs",
+    "bench": "node bench.cjs benchmarks/0.5.0.ux",
+    "icon": "node icon.cjs",
+    "setup:emulator": "node scripts/setup-emulator.cjs"
+  },
+  "devDependencies": {
+    "aiot-toolkit": "2.0.5",
+    "pngjs": "5.0.0"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "package": "com.tzh.motionlab",
+  "name": "运动实验室",
+  "versionName": "0.5.2",
+  "versionCode": 7,
+  "minPlatformVersion": 1000,
+  "icon": "/common/icon.png",
+  "deviceTypeList": ["watch", "band"],
+  "features": [{"name":"system.sensor"}],
+  "config": {"designWidth":336},
+  "router": {"entry":"pages/index","pages":{"pages/index":{"component":"index"}}}
+}
