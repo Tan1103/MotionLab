@@ -2,13 +2,13 @@
 
 在小米手环 10 Pro 上看见手腕的每一次加速。抬手、停下，再点暂停，就能沿着最近 12 秒的曲线，比较 X、Y、Z 三个方向的变化。
 
-**[下载 v0.5.2 · 调试签名 RPK](https://github.com/Tan1103/MotionLab/releases/download/v0.5.2/com.tzh.motionlab.debug.0.5.2.rpk)**　·　[版本说明与校验值](https://github.com/Tan1103/MotionLab/releases/tag/v0.5.2)　·　[反馈问题](https://github.com/Tan1103/MotionLab/issues)
+**运动实验室 0.5.2** · [AstroBox 投稿记录](https://github.com/AstralSightStudios/AstroBox-Repo/pull/3591) · [封面](screenshots/0.5.2/cover.png) · [反馈问题](https://github.com/Tan1103/MotionLab/issues)
 
-| 静置校准后 | 合成加速度 | 暂停查看 X 轴 |
+| 实时合成 | 静置参考 | 暂停查看 X 轴 |
 | :---: | :---: | :---: |
-| ![静止时读数接近零](screenshots/still.png) | ![12 秒测试曲线](screenshots/plot-test.png) | ![暂停后切换到 X 轴](screenshots/paused-x.png) |
+| ![实时合成](screenshots/0.5.2/01-live.png) | ![静置参考](screenshots/0.5.2/02-reference.png) | ![暂停查看 X 轴](screenshots/0.5.2/03-paused-x.png) |
 
-截图来自 Vela 模拟器，后两张为早期版本的波形回放。当前版本以 m/s² 显示估算值，真机兼容性和测量精度尚未验证。
+截图来自 0.5.2 版 Vela 模拟器，尚未完成真机验证。AstroBox 送审包使用独立发布证书，旧版 GitHub 调试包可能无法直接覆盖安装。加速度为估算值，真机精度尚未验证。
 
 适配 336 × 480，包名 `com.tzh.motionlab`。只用系统加速度计，不联网，不保存运动记录。
 
@@ -44,6 +44,8 @@ npm run build
 ```
 
 调试签名 RPK 位于 `dist/`。如需使用模拟器，运行 `npm run setup:emulator` 后执行 `npm start`。运行 `npm run icon` 可重绘应用资源。
+
+正式打包时，将自己的发布证书和私钥分别放在 `sign/release/certificate.pem` 和 `sign/release/private.pem`，再运行 `npx aiot release`。请安全备份签名文件，后续版本沿用同一证书，不要提交私钥。
 
 ## 回归验证
 
